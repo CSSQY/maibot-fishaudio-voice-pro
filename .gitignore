@@ -11,6 +11,7 @@ venv/
 config.toml
 config_back/
 output_audio/
+fishaudio_models_cache.json
 
 # OS & Editor
 .DS_Store

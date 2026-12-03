@@ -1,7 +1,7 @@
 """Fish Audio TTS 与音色克隆 MaiBot 插件。
 
 提供基于 Fish Audio OpenAPI v1 (POST /v1/tts) 的语音合成与即时音色复刻能力，
-支持 s2.1-pro-free / s2.1-pro / s2-pro / drama-3 / s1 模型，支持云端 reference_id
+支持 s3-pro-free / s3-pro / drama-3 / s2.1-pro / s2-pro / s1 模型及实时模型列表同步，支持云端 reference_id
 以及本地 voices/ 目录参考音频 MessagePack 即时克隆，并在失败时自动降级为纯文本回复。
 """
 
@@ -11,6 +11,8 @@ import asyncio
 import base64
 import copy
 import difflib
+import hashlib
+import json
 import logging
 import random
 import re
@@ -36,6 +38,25 @@ from maibot_sdk import (
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 from pydantic import model_validator
 
+try:
+    from maibot_sdk.config_widgets import ConfigWidget, ConfigWidgetState
+    _HAS_CONFIG_WIDGETS = True
+except ImportError:
+    _HAS_CONFIG_WIDGETS = False
+
+    @dataclass(frozen=True)
+    class ConfigWidget:
+        id: str
+        kind: str
+        label: str
+
+    @dataclass(frozen=True)
+    class ConfigWidgetState:
+        text: str = ""
+        tone: str = "neutral"
+        visible: bool = True
+        disabled: bool = False
+
 ReplyExtension = getattr(maibot_sdk, "ReplyExtension", None)
 if ReplyExtension is None:  # pragma: no cover - 兼容旧版 SDK 降级占位
     def ReplyExtension(*_args: Any, **_kwargs: Any):  # type: ignore[no-redef]
@@ -52,9 +73,12 @@ from .audio_processor import (
     wrap_raw_pcm_to_wav,
 )
 from .tts_service import (
+    DEPRECATED_MODEL_MIGRATIONS,
     FishAudioTTSService,
     FishSynthesisOptions,
     ReferenceSample,
+    fetch_fish_tts_models,
+    normalize_tts_model_list,
 )
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -109,6 +133,58 @@ _SENTENCE_SPLIT_RE = re.compile(
 )
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=[，、：,:])\s*")
 
+DEFAULT_VOICE_GATE_PROMPT = (
+    "你是语音发送策略前置裁判。请结合当前对话语境判断本轮回复是否应当使用语音。\n"
+    "判断标准：\n"
+    "- force（强制使用语音）：用户明确要求语音、撒娇哄人、道晚安/早安问候、情绪安慰或明显适合语音口语演绎的场景。\n"
+    "- forbid（禁止使用语音）：用户明确要求用文字或表示不方便听语音、技术教程/代码排错/分点说明/链接表格等适合阅读的信息、或刚刚已经连续发过语音。\n"
+    "- auto（交由主模型自主权衡）：常规闲聊或边界不明确的情况。"
+)
+_VOICE_GATE_ALLOWED_DECISIONS = frozenset({"force", "forbid", "auto"})
+_VOICE_GATE_DECISION_ALIASES: dict[str, str] = {
+    "force": "force",
+    "force_voice": "force",
+    "voice": "force",
+    "yes": "force",
+    "must_voice": "force",
+    "forbid": "forbid",
+    "forbid_voice": "forbid",
+    "text": "forbid",
+    "text_only": "forbid",
+    "no": "forbid",
+    "deny": "forbid",
+    "disable": "forbid",
+    "auto": "auto",
+    "allow": "auto",
+    "neutral": "auto",
+    "default": "auto",
+}
+_EXPLICIT_TEXT_ONLY_RE = re.compile(
+    r"(?:不要|别|不用|请勿|禁止|拒绝|先别|切勿).{0,4}(?:发|用|回|转)?语音"
+    r"|(?:用|打|发)文字(?:回|说|聊|就好|就行)"
+    r"|不方便听(?:语音)?|听不了语音|只发文字"
+)
+_EXPLICIT_VOICE_REQUEST_RE = re.compile(
+    r"(?:发|来|回|用|转|录).{0,4}(?:条|段|个)?语音"
+    r"|(?:语音|开口)(?:说|回|聊|读|念|讲)"
+    r"|(?:念|读|唱)(?:给|让)我听"
+    r"|想听(?:你)?(?:说话|声音|语音)"
+)
+_VOICE_GATE_CACHE_TTL_SECONDS = 45.0
+_MODELS_CACHE_FILENAME = "fishaudio_models_cache.json"
+_MODELS_REFRESH_TTL_SECONDS = 6 * 3600.0
+_MODELS_REFRESH_COOLDOWN_SECONDS = 15.0
+
+
+@dataclass(frozen=True)
+class VoiceGateDecision:
+    """前置 Prompt 语音裁决结果。"""
+
+    decision: Literal["force", "forbid", "auto"]
+    reason: str = ""
+    style: str = ""
+    source: str = "auto"
+
 
 class PluginSectionConfig(PluginConfigBase):
     """插件基础开关配置。"""
@@ -121,7 +197,7 @@ class PluginSectionConfig(PluginConfigBase):
         json_schema_extra={"label": "启用插件", "order": 1},
     )
     config_version: str = Field(
-        default="1.2.0",
+        default="1.3.0",
         description="配置文件版本号",
         json_schema_extra={"label": "配置版本", "order": 2},
     )
@@ -147,11 +223,21 @@ class VoiceSectionConfig(PluginConfigBase):
         description="Fish Audio TTS 接口地址（支持填写基础域名或完整 /v1/tts 路径）",
         json_schema_extra={"label": "接口地址", "order": 2},
     )
-    model: Literal["s2.1-pro-free", "s2.1-pro", "s2-pro", "drama-3", "s1"] = Field(
-        default="s2.1-pro-free",
-        description="Fish Audio 合成模型（通过 HTTP 请求头 model 字段传递）",
+    model: str = Field(
+        default=FishAudioTTSService.DEFAULT_MODEL,
+        description="Fish Audio 合成模型（通过 HTTP 请求头 model 字段传递；打开配置页或插件加载时自动从官方文档同步最新列表）",
         json_schema_extra={"label": "TTS 模型", "order": 3},
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_model(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            result = dict(data)
+            model = str(result.get("model") or "").strip()
+            result["model"] = DEPRECATED_MODEL_MIGRATIONS.get(model.lower(), model) or FishAudioTTSService.DEFAULT_MODEL
+            return result
+        return data
     voice_mode: Literal["auto", "reference_id", "clone", "default"] = Field(
         default="auto",
         description=(
@@ -554,6 +640,107 @@ class AutoVoiceSectionConfig(PluginConfigBase):
         return copied
 
 
+class VoiceGateSectionConfig(PluginConfigBase):
+    """前置 Prompt 语音裁决与三态硬干涉配置（仅 mode=planner 生效）。"""
+
+    __ui_label__ = "前置 Prompt 语音裁决"
+
+    enabled: bool = Field(
+        default=True,
+        description="是否在 Planner 回复前根据自定义前置判断 Prompt 裁决本轮是否允许或强制使用语音",
+        json_schema_extra={"label": "启用前置语音裁决", "order": 1},
+    )
+    mode: Literal["llm_gate", "prompt_only"] = Field(
+        default="llm_gate",
+        description=(
+            "裁决执行方式：llm_gate（前置轻量模型输出 force/forbid/auto 三态裁决并对工具与出站链路施加硬干涉）、"
+            "prompt_only（不额外调用模型，仅将前置判断 Prompt 注入给主 Planner 参考）"
+        ),
+        json_schema_extra={
+            "label": "前置裁决模式",
+            "order": 2,
+            "i18n": {
+                "zh-CN": {
+                    "choice:llm_gate": "独立裁判 + 三态硬干涉 (llm_gate)",
+                    "choice:prompt_only": "仅注入前置引导 Prompt (prompt_only)",
+                }
+            },
+        },
+    )
+    model_task: str = Field(
+        default="",
+        description="前置裁判调用 ctx.llm.generate 时使用的模型任务名或具体模型名（建议填 utils 等轻量任务，留空走宿主默认）",
+        json_schema_extra={
+            "label": "裁判模型任务名 (model_task)",
+            "order": 3,
+            "placeholder": "留空使用默认，建议填 utils",
+        },
+    )
+    decision_prompt: str = Field(
+        default=DEFAULT_VOICE_GATE_PROMPT,
+        description=(
+            "自定义前置判断 Prompt；支持占位符 {latest_user_message}、{recent_messages}、"
+            "{planner_temperature}、{seconds_since_last_voice}"
+        ),
+        json_schema_extra={
+            "label": "前置语音判断 Prompt",
+            "x-widget": "textarea",
+            "rows": 5,
+            "order": 4,
+        },
+    )
+    temperature: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=1.0,
+        description="前置裁判大模型采样温度（0.0 - 1.0，越低裁决越稳定）",
+        json_schema_extra={
+            "label": "裁判采样温度",
+            "x-widget": "slider",
+            "step": 0.05,
+            "order": 5,
+        },
+    )
+    timeout_seconds: float = Field(
+        default=3.5,
+        ge=0.5,
+        le=15.0,
+        description="前置裁判单次 LLM 最大等待秒数（超时立即无感降级为 auto，不阻塞主流程）",
+        json_schema_extra={"label": "裁判超时（秒）", "order": 6},
+    )
+    context_messages: int = Field(
+        default=6,
+        ge=1,
+        le=20,
+        description="送入前置裁判参考的最近对话条数（1 - 20）",
+        json_schema_extra={"label": "参考上下文条数", "order": 7},
+    )
+    cooldown_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=600.0,
+        description="同一会话两次语音回复之间的最短冷却秒数（0 表示关闭；用户明确要求语音时可突破冷却）",
+        json_schema_extra={"label": "语音防刷屏冷却（秒）", "order": 8},
+    )
+    fast_rules_enabled: bool = Field(
+        default=True,
+        description="是否开启零延迟本地快速短路规则（如明确求语音/拒收语音、代码块、冷却期直接裁决，免调 LLM）",
+        json_schema_extra={"label": "启用快速规则短路", "order": 9},
+    )
+    force_fallback_on_text: bool = Field(
+        default=True,
+        description="当裁判裁决为 force 但主模型仍仅返回纯文字时，是否在出站拦截阶段强制转为语音发出",
+        json_schema_extra={"label": "force 裁决出站强转兜底", "order": 10},
+    )
+    force_token_ttl_seconds: float = Field(
+        default=30.0,
+        ge=5.0,
+        le=120.0,
+        description="force 裁决出站强转兜底令牌的有效时长（秒）",
+        json_schema_extra={"label": "强制兜底令牌有效期（秒）", "order": 11},
+    )
+
+
 class StorageSectionConfig(PluginConfigBase):
     """输出语音文件存储路径与自动清理策略。"""
 
@@ -683,6 +870,7 @@ class FishAudioPluginConfig(PluginConfigBase):
     plugin: PluginSectionConfig = Field(default_factory=PluginSectionConfig)
     voice: VoiceSectionConfig = Field(default_factory=VoiceSectionConfig)
     auto_voice: AutoVoiceSectionConfig = Field(default_factory=AutoVoiceSectionConfig)
+    voice_gate: VoiceGateSectionConfig = Field(default_factory=VoiceGateSectionConfig)
     emotion: EmotionSectionConfig = Field(default_factory=EmotionSectionConfig)
     storage: StorageSectionConfig = Field(default_factory=StorageSectionConfig)
     generation: GenerationSectionConfig = Field(default_factory=GenerationSectionConfig)
@@ -782,7 +970,7 @@ _RULE_STRONG_EXCITED_WORDS = (
 )
 
 
-def format_emotion_tag(tag_body: str, model: str = "s2.1-pro-free") -> str:
+def format_emotion_tag(tag_body: str, model: str = FishAudioTTSService.DEFAULT_MODEL) -> str:
     """按目标 Fish Audio 模型语法格式化单个情绪/语气标签。"""
     cleaned = _STYLE_BLOCK_RE.sub("", str(tag_body or "")).strip()
     cleaned = cleaned.strip("[]()（）").strip()
@@ -807,7 +995,7 @@ def _extract_inline_tags(
     text: str,
     *,
     reference_plain: str = "",
-    model: str = "s2.1-pro-free",
+    model: str = FishAudioTTSService.DEFAULT_MODEL,
 ) -> tuple[str, dict[int, list[str]]]:
     """从候选文本中剥离行内标签，并返回 (去标签纯文本, {纯文本偏移: [规范化标签...]})。"""
     raw = text or ""
@@ -871,7 +1059,7 @@ def _clean_llm_emotion_candidate(candidate_text: str, original_text: str) -> str
 def reconcile_injected_text(
     original_text: str,
     candidate_text: str,
-    model: str = "s2.1-pro-free",
+    model: str = FishAudioTTSService.DEFAULT_MODEL,
 ) -> Optional[str]:
     """校对并锚定注入标签后的文本，确保原始台词一字不改；差异过大则返回 None。"""
     orig = original_text or ""
@@ -1013,7 +1201,7 @@ def _analyze_sentence_emotion(core: str, *, is_first: bool) -> tuple[str, Option
     return ("平静" if is_first else ""), None
 
 
-def inject_emotion_tags_by_rules(text: str, model: str = "s2.1-pro-free") -> str:
+def inject_emotion_tags_by_rules(text: str, model: str = FishAudioTTSService.DEFAULT_MODEL) -> str:
     """使用零延迟本地启发式规则为台词注入行内 Fish Audio 情绪/语气标签。"""
     raw = text or ""
     if not raw.strip() or not _SPEAKABLE_CHAR_RE.search(raw):
@@ -1062,7 +1250,7 @@ def inject_emotion_tags_by_rules(text: str, model: str = "s2.1-pro-free") -> str
 def map_annotated_to_segments(
     segments: Sequence[str],
     annotated: str,
-    model: str = "s2.1-pro-free",
+    model: str = FishAudioTTSService.DEFAULT_MODEL,
 ) -> list[str]:
     """将完整注入后的带标签文本精确拆回各个分段，并跨段自动延续活跃情绪标签。"""
     seg_list = list(segments)
@@ -1424,11 +1612,261 @@ def _find_voice_extension_key(tool_definitions: Any) -> str:
     return _DEFAULT_VOICE_EXTENSION_FULL_NAME
 
 
-def _build_planner_voice_instruction(temperature: float, extension_full_name: str) -> str:
+def _has_voice_capable_tools(tool_definitions: Any) -> bool:
+    """判断当前候选工具列表是否包含语音工具或 reply 语音扩展（用于过滤子代理空工具调用）。"""
+    if not isinstance(tool_definitions, list) or not tool_definitions:
+        return False
+    for raw_tool in tool_definitions:
+        if not isinstance(raw_tool, dict):
+            continue
+        fn = raw_tool.get("function")
+        if not isinstance(fn, dict):
+            continue
+        fn_name = fn.get("name")
+        if fn_name == "send_voice_reply":
+            return True
+        if fn_name == "reply":
+            params = fn.get("parameters")
+            props = params.get("properties") if isinstance(params, dict) else None
+            plugin_opts = props.get("plugin_options") if isinstance(props, dict) else None
+            ext_props = plugin_opts.get("properties") if isinstance(plugin_opts, dict) else None
+            if isinstance(ext_props, dict):
+                for key in ext_props:
+                    key_str = str(key)
+                    if key_str == _DEFAULT_VOICE_EXTENSION_FULL_NAME or (
+                        key_str.endswith(f".{_VOICE_REPLY_EXTENSION_NAME}") and "fishaudio" in key_str.lower()
+                    ):
+                        return True
+    return False
+
+
+def _extract_item_visible_text(entry: Any) -> str:
+    """从序列化的 Context Item 字典或对象中提取可见正文文本。"""
+    if isinstance(entry, Mapping):
+        parts = entry.get("parts")
+    else:
+        parts = getattr(entry, "parts", None)
+    if not isinstance(parts, Sequence) or isinstance(parts, (str, bytes)):
+        return ""
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, Mapping):
+            ptype = str(part.get("type") or "").strip().lower()
+            if ptype == "text" or (not ptype and "text" in part):
+                texts.append(str(part.get("text") or ""))
+            elif ptype == "refusal":
+                texts.append(str(part.get("refusal") or ""))
+        else:
+            val = getattr(part, "text", None)
+            if val is not None:
+                texts.append(str(val))
+    return "".join(texts).strip()
+
+
+def extract_planner_context_summary(
+    items: Sequence[Any],
+    *,
+    max_messages: int = 6,
+) -> tuple[str, str, str]:
+    """从 Planner Context Items 提取 (最新用户消息, 最近对话摘要, 当轮去重指纹)。"""
+    history_lines: list[tuple[str, str]] = []
+    latest_user_text = ""
+    latest_user_id = ""
+    user_count = 0
+
+    for entry in items:
+        if isinstance(entry, Mapping):
+            item_type = str(entry.get("item_type") or "")
+            meta = entry.get("meta")
+            item_id = str(meta.get("item_id") or "") if isinstance(meta, Mapping) else ""
+        else:
+            item_type = type(entry).__name__
+            meta = getattr(entry, "meta", None)
+            item_id = str(getattr(meta, "item_id", "") or "") if meta is not None else ""
+
+        if item_type == "SystemMessageItem" and item_id.startswith(_PLANNER_VOICE_ITEM_PREFIX):
+            continue
+        if item_type not in {"UserMessageItem", "AssistantMessageItem"}:
+            continue
+
+        visible = _extract_item_visible_text(entry)
+        if not visible:
+            continue
+        clipped = visible[:300]
+        if item_type == "UserMessageItem":
+            user_count += 1
+            latest_user_text = visible
+            latest_user_id = item_id
+            history_lines.append(("用户", clipped))
+        else:
+            history_lines.append(("助手", clipped))
+
+    limit = max(1, int(max_messages or 6))
+    recent_pairs = history_lines[-limit:]
+    recent_transcript = "\n".join(f"{role}: {txt}" for role, txt in recent_pairs)
+    if latest_user_text:
+        fp_seed = f"{latest_user_id or user_count}:{latest_user_text[:200]}"
+    elif recent_transcript:
+        fp_seed = f"ctx:{recent_transcript[:200]}"
+    else:
+        fp_seed = ""
+    turn_fingerprint = hashlib.sha1(fp_seed.encode("utf-8")).hexdigest()[:16] if fp_seed else ""
+    return latest_user_text, recent_transcript, turn_fingerprint
+
+
+def evaluate_voice_gate_fast_rules(
+    latest_user_text: str,
+    *,
+    cooldown_remaining_sec: float = 0.0,
+) -> Optional[VoiceGateDecision]:
+    """零延迟本地快速短路规则：命中最明确场景时免调用前置 LLM 裁判。"""
+    text = (latest_user_text or "").strip()
+    if text and _EXPLICIT_TEXT_ONLY_RE.search(text):
+        return VoiceGateDecision(
+            decision="forbid",
+            reason="用户明确要求使用文字或不方便收听语音",
+            source="fast_rule",
+        )
+    if text and _EXPLICIT_VOICE_REQUEST_RE.search(text):
+        return VoiceGateDecision(
+            decision="force",
+            reason="用户明确要求语音回复",
+            source="fast_rule",
+        )
+    if cooldown_remaining_sec > 0.0:
+        return VoiceGateDecision(
+            decision="forbid",
+            reason=f"处于语音冷却期（剩余 {cooldown_remaining_sec:.1f}s）",
+            source="fast_rule",
+        )
+    if text and (
+        "```" in text
+        or "Traceback (most recent call last)" in text
+        or (("http://" in text or "https://" in text) and len(text) > 120)
+    ):
+        return VoiceGateDecision(
+            decision="forbid",
+            reason="包含代码块、异常堆栈或长链接内容",
+            source="fast_rule",
+        )
+    return None
+
+
+def build_voice_gate_prompt(
+    template: str,
+    *,
+    latest_user_message: str,
+    recent_messages: str,
+    planner_temperature: float,
+    seconds_since_last_voice: str,
+) -> str:
+    """构造安全的前置语音裁决 Prompt，支持占位符替换与自由文案自动补全输出协议。"""
+    raw_tpl = (template or "").strip() or DEFAULT_VOICE_GATE_PROMPT
+    has_context_placeholder = (
+        "{latest_user_message}" in raw_tpl or "{recent_messages}" in raw_tpl
+    )
+    prompt = (
+        raw_tpl.replace("{latest_user_message}", latest_user_message or "（无）")
+        .replace("{recent_messages}", recent_messages or latest_user_message or "（暂无对话上下文）")
+        .replace("{planner_temperature}", f"{max(0.0, min(1.0, float(planner_temperature))):.2f}")
+        .replace("{seconds_since_last_voice}", seconds_since_last_voice)
+    )
+    if not has_context_placeholder:
+        prompt += (
+            f"\n\n【最近对话上下文】\n{recent_messages or latest_user_message or '（暂无对话上下文）'}"
+            f"\n\n【最新用户消息】\n{latest_user_message or '（无）'}"
+            f"\n\n【运行状态】Planner 语音倾向温度：{max(0.0, min(1.0, float(planner_temperature))):.2f}，"
+            f"距上次发送语音：{seconds_since_last_voice}"
+        )
+    if '"decision"' not in prompt and "'decision'" not in prompt:
+        prompt += (
+            "\n\n请只输出一个合法 JSON 对象，不要输出 Markdown 代码块或任何额外解释：\n"
+            '{"decision": "force" | "forbid" | "auto", "reason": "简短原因", "style": "可选语气标签如 gentle/happy/calm，不指定留空字符串"}'
+        )
+    return prompt
+
+
+def parse_voice_gate_response(raw_text: str) -> Optional[VoiceGateDecision]:
+    """解析前置裁判 LLM 返回的 JSON 或关键词结果，解析失败返回 None。"""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return None
+    fence_match = _CODE_FENCE_RE.match(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    parsed_obj: Any = None
+    try:
+        parsed_obj = json.loads(cleaned)
+    except ValueError:
+        start_idx = cleaned.find("{")
+        end_idx = cleaned.rfind("}")
+        if start_idx != -1 and end_idx > start_idx:
+            try:
+                parsed_obj = json.loads(cleaned[start_idx : end_idx + 1])
+            except ValueError:
+                parsed_obj = None
+
+    if isinstance(parsed_obj, dict):
+        raw_dec = str(
+            parsed_obj.get("decision")
+            or parsed_obj.get("result")
+            or parsed_obj.get("action")
+            or ""
+        ).strip().lower()
+        mapped = _VOICE_GATE_DECISION_ALIASES.get(raw_dec)
+        if mapped in _VOICE_GATE_ALLOWED_DECISIONS:
+            reason = str(parsed_obj.get("reason") or "").strip()[:120]
+            style = str(parsed_obj.get("style") or "").strip("[]()（） \t\r\n")[:32]
+            return VoiceGateDecision(
+                decision=mapped,  # type: ignore[arg-type]
+                reason=reason,
+                style=style,
+                source="llm",
+            )
+        return None
+
+    if len(cleaned) <= 64:
+        tokens = re.findall(r"\b[a-z_]+\b", cleaned.lower())
+        mapped_tokens = {
+            _VOICE_GATE_DECISION_ALIASES[tok]
+            for tok in tokens
+            if tok in _VOICE_GATE_DECISION_ALIASES
+        }
+        if len(mapped_tokens) == 1:
+            only_dec = next(iter(mapped_tokens))
+            return VoiceGateDecision(
+                decision=only_dec,  # type: ignore[arg-type]
+                reason="",
+                style="",
+                source="llm",
+            )
+    return None
+
+
+def _build_planner_voice_instruction(
+    temperature: float,
+    extension_full_name: str,
+    *,
+    force_voice: bool = False,
+    style_hint: str = "",
+    custom_prompt: str = "",
+) -> str:
     """构造注入给 MaiSaka Planner 的动态语音策略指引。"""
     clamped = max(0.0, min(1.0, float(temperature)))
+    if force_voice:
+        style_note = f"建议语气/风格：{style_hint}（可在扩展 style 字段填写）。" if style_hint else ""
+        return (
+            "【Fish Audio 语音回复策略（前置裁判：强制本轮使用语音）】\n"
+            f"本轮已由前置语音裁决强制指定为语音回复：请在 reply 工具的 plugin_options[\"{extension_full_name}\"] "
+            "中启用语音扩展并务必设置 use_voice=true、explicit_request=true"
+            "（被动发言模式则直接要求本次采用语音回复）；"
+            "正文请使用自然口语短句，禁止 Markdown 列表、链接、代码块或大段书面说明。"
+            f"{style_note}"
+        )
+
     tier_label, tier_guidance = _resolve_temperature_tier(clamped)
-    return (
+    base_text = (
         "【Fish Audio 语音回复策略】\n"
         f"当前语音倾向温度：{clamped:.2f}（{tier_label}）。{tier_guidance}\n"
         f"需要发送语音时：优先在 reply 工具的 plugin_options[\"{extension_full_name}\"] 中启用"
@@ -1437,6 +1875,10 @@ def _build_planner_voice_instruction(temperature: float, extension_full_name: st
         "参考边界：适合语音（情绪安慰、撒娇关心、道别问候、接梗吐槽、对方刚发来语音或明确要求语音）；"
         "建议保持文字（超过两三句的长内容、分点列举、原理/步骤解释、含网址链接或代码块、以及上一条刚连续用过语音的普通应答）。"
     )
+    extra_rule = (custom_prompt or "").strip()
+    if extra_rule:
+        return f"{base_text}\n附加判断准则：{extra_rule}"
+    return base_text
 
 
 def _filter_voice_tools_for_non_planner(tool_definitions: Any) -> tuple[list[Any], bool]:
@@ -1675,6 +2117,13 @@ class FishAudioVoicePlugin(MaiBotPlugin):
     """Fish Audio TTS 与即时音色克隆插件实现。"""
 
     config_model = FishAudioPluginConfig
+    config_widgets = (
+        [
+            ConfigWidget(id="models_status", kind="status", label="TTS 模型列表状态"),
+            ConfigWidget(id="refresh_models", kind="action", label="刷新模型列表"),
+        ]
+        if _HAS_CONFIG_WIDGETS else []
+    )
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -1684,9 +2133,22 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         self._max_concurrency: int = 1
         self._fallback_bypass: dict[tuple[str, str], float] = {}
         self._random_decisions: dict[str, tuple[bool, float]] = {}
+        self._gate_decisions: dict[tuple[str, str], tuple[VoiceGateDecision, float]] = {}
+        self._forced_voice_tokens: dict[str, tuple[float, str]] = {}
+        self._last_voice_sent_at: dict[str, float] = {}
+        self._available_models: list[str] = list(FishAudioTTSService.DEFAULT_SUPPORTED_MODELS)
+        self._models_source = "builtin"
+        self._models_updated_at = 0.0
+        self._models_last_error = ""
+        self._models_last_attempt_at = 0.0
+        self._models_refresh_lock = asyncio.Lock()
+        self._models_refresh_in_progress = False
+        self._models_refresh_task: Optional[asyncio.Task[Any]] = None
+        self._models_periodic_task: Optional[asyncio.Task[Any]] = None
+        self._unloading = False
 
     def normalize_plugin_config(self, config_data: Mapping[str, Any] | None) -> tuple[dict[str, Any], bool]:
-        """在 SDK 默认值补齐前迁移旧版 [auto_voice].enabled 至 mode。"""
+        """在 SDK 默认值补齐前迁移旧版配置。"""
         if not isinstance(config_data, Mapping):
             return super().normalize_plugin_config(config_data)
 
@@ -1698,6 +2160,15 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             auto_copy["mode"] = "always" if bool(auto_copy.pop("enabled")) else "off"
             prepared["auto_voice"] = auto_copy
             migrated = True
+
+        raw_voice = prepared.get("voice")
+        if isinstance(raw_voice, Mapping):
+            model = str(raw_voice.get("model") or "").strip().lower()
+            if model in DEPRECATED_MODEL_MIGRATIONS:
+                voice_copy = dict(raw_voice)
+                voice_copy["model"] = DEPRECATED_MODEL_MIGRATIONS[model]
+                prepared["voice"] = voice_copy
+                migrated = True
 
         normalized, changed = super().normalize_plugin_config(prepared)
         return normalized, changed or migrated
@@ -1714,6 +2185,154 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         if ctx_logger is not None:
             return ctx_logger
         return logging.getLogger("fishaudio.plugin")
+
+    def _models_cache_path(self) -> Optional[Path]:
+        paths = getattr(self._safe_ctx(), "paths", None)
+        data_dir = getattr(paths, "data_dir", None)
+        return Path(data_dir) / _MODELS_CACHE_FILENAME if data_dir else None
+
+    def _load_models_cache_sync(self, path: Path) -> Optional[dict[str, Any]]:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            models = normalize_tts_model_list(payload.get("models", []))
+            if models:
+                return {"models": models, "source": str(payload.get("source") or "cache"),
+                        "updated_at": float(payload.get("updated_at") or 0.0)}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return None
+
+    def _save_models_cache_sync(self, path: Path, payload: dict[str, Any]) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        except OSError as exc:
+            self._log.warning("保存 Fish Audio 模型缓存失败: %s", exc)
+
+    def _is_models_cache_stale(self) -> bool:
+        return self._models_updated_at <= 0 or time.time() - self._models_updated_at >= _MODELS_REFRESH_TTL_SECONDS
+
+    def _models_status_snapshot(self, *, success: bool) -> dict[str, Any]:
+        return {"success": success, "models": list(self._available_models), "source": self._models_source,
+                "updated_at": self._models_updated_at, "error": self._models_last_error}
+
+    async def refresh_available_models(self, *, force: bool = False, timeout_seconds: float = 5.0) -> dict[str, Any]:
+        async with self._models_refresh_lock:
+            if not force and (
+                not self._is_models_cache_stale()
+                or time.monotonic() - self._models_last_attempt_at < _MODELS_REFRESH_COOLDOWN_SECONDS
+            ):
+                return self._models_status_snapshot(success=True)
+            self._models_refresh_in_progress = True
+            self._models_last_attempt_at = time.monotonic()
+            try:
+                try:
+                    result = await fetch_fish_tts_models(
+                        timeout_seconds=timeout_seconds, logger=self._log
+                    )
+                except Exception as exc:
+                    result = {"success": False, "error": str(exc)}
+                models = normalize_tts_model_list(result.get("models") or []) if result.get("success") else []
+                if models:
+                    changed = models != self._available_models or self._models_updated_at <= 0
+                    self._available_models = models
+                    self._models_source = str(result.get("source") or "capabilities_md")
+                    self._models_updated_at = float(result.get("fetched_at") or time.time())
+                    self._models_last_error = ""
+                    path = self._models_cache_path()
+                    if path is not None:
+                        await asyncio.to_thread(self._save_models_cache_sync, path, {
+                            "models": models, "source": self._models_source, "updated_at": self._models_updated_at
+                        })
+                    if changed:
+                        self._log.info("Fish Audio TTS 模型列表已更新: %s", ", ".join(models))
+                else:
+                    self._models_last_error = str(result.get("error") or "fetch failed")
+                return self._models_status_snapshot(success=bool(models))
+            finally:
+                self._models_refresh_in_progress = False
+
+    def _schedule_models_refresh(self, *, force: bool = False) -> None:
+        if self._unloading or (self._models_refresh_task is not None and not self._models_refresh_task.done()):
+            return
+        if not force and time.monotonic() - self._models_last_attempt_at < _MODELS_REFRESH_COOLDOWN_SECONDS:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.refresh_available_models(force=force))
+        self._models_refresh_task = task
+
+        def complete(done: asyncio.Task[Any]) -> None:
+            if self._models_refresh_task is done:
+                self._models_refresh_task = None
+            if not done.cancelled():
+                try:
+                    done.result()
+                except Exception as exc:
+                    self._log.warning("后台刷新 Fish Audio 模型列表失败: %s", exc)
+
+        task.add_done_callback(complete)
+
+    async def _models_periodic_refresh_loop(self) -> None:
+        try:
+            while not self._unloading:
+                await asyncio.sleep(_MODELS_REFRESH_TTL_SECONDS)
+                if not self._unloading:
+                    await self.refresh_available_models(force=True)
+        except asyncio.CancelledError:
+            pass
+
+    def _get_effective_model_choices(self) -> list[str]:
+        choices = list(self._available_models or FishAudioTTSService.DEFAULT_SUPPORTED_MODELS)
+        try:
+            configured = str(self.config.voice.model or "").strip()
+        except (RuntimeError, AttributeError):
+            configured = ""
+        if configured and configured not in choices and configured.lower() not in DEPRECATED_MODEL_MIGRATIONS:
+            choices.append(configured)
+        return choices
+
+    def get_webui_config_schema(
+        self, *, plugin_id: str = "", plugin_name: str = "", plugin_version: str = "",
+        plugin_description: str = "", plugin_author: str = ""
+    ) -> dict[str, Any]:
+        schema = super().get_webui_config_schema(
+            plugin_id=plugin_id, plugin_name=plugin_name, plugin_version=plugin_version,
+            plugin_description=plugin_description, plugin_author=plugin_author,
+        )
+        if self._is_models_cache_stale() and not self._unloading:
+            self._schedule_models_refresh()
+        model_field = schema.get("sections", {}).get("voice", {}).get("fields", {}).get("model")
+        if isinstance(model_field, dict):
+            model_field["type"] = "select"
+            model_field["ui_type"] = "select"
+            model_field["choices"] = self._get_effective_model_choices()
+            model_field["default"] = FishAudioTTSService.DEFAULT_MODEL
+            model_field["hint"] = (
+                f"已于 {datetime.fromtimestamp(self._models_updated_at):%Y-%m-%d %H:%M:%S} 同步 ({self._models_source})"
+                if self._models_updated_at > 0 else "当前为内置模型列表；打开配置页或点击刷新模型列表可从 docs.fish.audio 同步"
+            )
+        return schema
+
+    async def get_config_widget_state(self) -> dict[str, Any]:
+        models = self._get_effective_model_choices()
+        source = {"capabilities_md": "官方文档", "openapi_json": "OpenAPI 降级",
+                  "capabilities_html": "网页降级", "cache": "本地缓存", "builtin": "内置兜底"}.get(
+                      self._models_source, self._models_source)
+        stamp = datetime.fromtimestamp(self._models_updated_at).strftime("%Y-%m-%d %H:%M:%S") if self._models_updated_at > 0 else "未同步"
+        text = f"{len(models)} 个模型: {', '.join(models)}；来源: {source}；同步: {stamp}"
+        if self._models_last_error:
+            text += f"；错误: {self._models_last_error}"
+        tone = "warning" if self._models_last_error else "success" if self._models_updated_at > 0 else "neutral"
+        return {"models_status": ConfigWidgetState(text=text, tone=tone),
+                "refresh_models": ConfigWidgetState(disabled=self._models_refresh_in_progress)}
+
+    async def on_config_widget_action(self, action_id: str) -> None:
+        if action_id != "refresh_models":
+            raise ValueError(f"未知配置页操作: {action_id}")
+        await self.refresh_available_models(force=True, timeout_seconds=5.0)
 
     def _is_enabled(self) -> bool:
         try:
@@ -1757,6 +2376,8 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         cfg: FishAudioPluginConfig = self.config
         old_service = self._tts_service
         self._random_decisions.clear()
+        self._gate_decisions.clear()
+        self._forced_voice_tokens.clear()
 
         self._max_concurrency = max(1, int(cfg.request.max_concurrency or 1))
         self._semaphore = asyncio.Semaphore(self._max_concurrency)
@@ -1797,7 +2418,19 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             self._log.warning("清理输出语音目录失败: %s", exc)
 
     async def on_load(self) -> None:
+        self._unloading = False
         self._rebuild_runtime()
+        cache_path = self._models_cache_path()
+        if cache_path is not None:
+            cached = await asyncio.to_thread(self._load_models_cache_sync, cache_path)
+            if cached is not None:
+                self._available_models = cached["models"]
+                self._models_source = "cache"
+                self._models_updated_at = cached["updated_at"]
+        if self._is_models_cache_stale():
+            self._schedule_models_refresh()
+        if self._models_periodic_task is None or self._models_periodic_task.done():
+            self._models_periodic_task = asyncio.create_task(self._models_periodic_refresh_loop())
         await self._run_storage_prune()
         voices = self._discover_local_voices()
         cfg = self.config
@@ -1817,6 +2450,17 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         )
 
     async def on_unload(self) -> None:
+        self._unloading = True
+        tasks = [task for task in (self._models_periodic_task, self._models_refresh_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._models_periodic_task = None
+        self._models_refresh_task = None
         await self._run_storage_prune()
         service = self._tts_service
         self._tts_service = None
@@ -2208,7 +2852,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         if skip_tagged and has_inline_emotion_tags(raw):
             return text
 
-        target_model = (model or self.config.voice.model or "s2.1-pro-free").strip()
+        target_model = (model or self.config.voice.model or FishAudioTTSService.DEFAULT_MODEL).strip()
         mode = str(getattr(emotion_cfg, "mode", "hybrid") or "hybrid").strip().lower()
 
         if mode in {"llm", "hybrid"}:
@@ -2286,7 +2930,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         if not force_emotion and (emotion_cfg is None or not emotion_cfg.enabled):
             return seg_list
 
-        target_model = (model or self.config.voice.model or "s2.1-pro-free").strip()
+        target_model = (model or self.config.voice.model or FishAudioTTSService.DEFAULT_MODEL).strip()
         if len(seg_list) == 1:
             return [
                 await self.inject_emotion_tags(
@@ -2612,7 +3256,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         """按顺序合成多个文本分片，受可选总预算约束，返回 (已成功列表, 首个失败索引, 失败原因)。"""
         synthesized: list[dict[str, Any]] = []
         deadline = time.monotonic() + total_budget_sec if total_budget_sec else None
-        target_model = str(getattr(getattr(self.config, "voice", None), "model", "") or "s2.1-pro-free")
+        target_model = str(getattr(getattr(self.config, "voice", None), "model", "") or FishAudioTTSService.DEFAULT_MODEL)
 
         prepared_segments = list(segments)
         try:
@@ -2686,17 +3330,135 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             sent_count += 1
         return sent_count, ""
 
+    def _record_voice_sent(self, stream_id: str) -> None:
+        sid = (stream_id or "").strip()
+        if sid:
+            self._last_voice_sent_at[sid] = time.monotonic()
+
+    def _cooldown_remaining_seconds(self, stream_id: str) -> float:
+        vg = getattr(self.config, "voice_gate", None)
+        cooldown = float(getattr(vg, "cooldown_seconds", 0.0) or 0.0)
+        sid = (stream_id or "").strip()
+        if cooldown <= 0.0 or not sid or sid not in self._last_voice_sent_at:
+            return 0.0
+        elapsed = time.monotonic() - self._last_voice_sent_at[sid]
+        return max(0.0, cooldown - elapsed)
+
+    def _register_forced_voice_token(self, stream_id: str, style_hint: str = "") -> None:
+        sid = (stream_id or "").strip()
+        if not sid:
+            return
+        vg = getattr(self.config, "voice_gate", None)
+        ttl = max(5.0, float(getattr(vg, "force_token_ttl_seconds", 30.0) or 30.0))
+        now = time.monotonic()
+        self._forced_voice_tokens = {k: v for k, v in self._forced_voice_tokens.items() if v[0] > now}
+        self._forced_voice_tokens[sid] = (now + ttl, (style_hint or "").strip())
+
+    def _clear_forced_voice_token(self, stream_id: str) -> None:
+        sid = (stream_id or "").strip()
+        if sid:
+            self._forced_voice_tokens.pop(sid, None)
+
+    def _consume_forced_voice_token(self, stream_id: str) -> Optional[str]:
+        sid = (stream_id or "").strip()
+        now = time.monotonic()
+        self._forced_voice_tokens = {k: v for k, v in self._forced_voice_tokens.items() if v[0] > now}
+        if not sid or sid not in self._forced_voice_tokens:
+            return None
+        _, style_hint = self._forced_voice_tokens.pop(sid)
+        return style_hint
+
+    async def _evaluate_voice_gate(
+        self,
+        *,
+        session_id: str,
+        items: list[Any],
+    ) -> VoiceGateDecision:
+        """执行前置 Prompt 语音裁决（支持单轮思考缓存、快速规则短路与短超时 LLM 裁判）。"""
+        vg = getattr(self.config, "voice_gate", None)
+        if vg is None or not vg.enabled:
+            return VoiceGateDecision(decision="auto", source="disabled")
+
+        max_msgs = int(getattr(vg, "context_messages", 6) or 6)
+        latest_user_text, recent_transcript, turn_fp = extract_planner_context_summary(
+            items,
+            max_messages=max_msgs,
+        )
+
+        now = time.monotonic()
+        self._gate_decisions = {k: v for k, v in self._gate_decisions.items() if v[1] > now}
+        cache_key = (session_id or "default", turn_fp)
+        if turn_fp and cache_key in self._gate_decisions:
+            cached_dec, _ = self._gate_decisions[cache_key]
+            return cached_dec
+
+        cooldown_rem = self._cooldown_remaining_seconds(session_id)
+        decision: Optional[VoiceGateDecision] = None
+
+        if bool(getattr(vg, "fast_rules_enabled", True)):
+            decision = evaluate_voice_gate_fast_rules(
+                latest_user_text,
+                cooldown_remaining_sec=cooldown_rem,
+            )
+
+        if decision is None and (latest_user_text or recent_transcript):
+            ctx = self._safe_ctx()
+            llm_cap = getattr(ctx, "llm", None) if ctx is not None else None
+            generate_fn = getattr(llm_cap, "generate", None) if llm_cap is not None else None
+            if callable(generate_fn):
+                last_sent_ts = self._last_voice_sent_at.get(session_id) if session_id else None
+                since_desc = (
+                    f"{max(0.0, now - last_sent_ts):.0f} 秒前"
+                    if last_sent_ts is not None
+                    else "本会话尚无记录"
+                )
+                prompt = build_voice_gate_prompt(
+                    str(getattr(vg, "decision_prompt", "") or ""),
+                    latest_user_message=latest_user_text,
+                    recent_messages=recent_transcript,
+                    planner_temperature=float(getattr(self.config.auto_voice, "planner_temperature", 0.5)),
+                    seconds_since_last_voice=since_desc,
+                )
+                gen_kwargs: dict[str, Any] = {
+                    "prompt": prompt,
+                    "temperature": max(0.0, min(1.0, float(getattr(vg, "temperature", 0.1)))),
+                    "max_tokens": 180,
+                }
+                model_task = str(getattr(vg, "model_task", "") or "").strip()
+                if model_task:
+                    gen_kwargs["task_name"] = model_task
+                timeout_sec = max(0.5, float(getattr(vg, "timeout_seconds", 3.5) or 3.5))
+                try:
+                    result = await asyncio.wait_for(generate_fn(**gen_kwargs), timeout=timeout_sec)
+                    if isinstance(result, dict) and result.get("success"):
+                        parsed = parse_voice_gate_response(str(result.get("response") or ""))
+                        if parsed is not None:
+                            decision = parsed
+                        else:
+                            self._log.warning("前置语音裁决 LLM 输出解析失败，回退 auto")
+                except asyncio.TimeoutError:
+                    self._log.warning("前置语音裁决 LLM 超时（%.1fs），无感降级为 auto", timeout_sec)
+                except Exception as exc:  # noqa: BLE001
+                    self._log.warning("前置语音裁决调用异常，无感降级为 auto: %s", exc)
+
+        if decision is None:
+            decision = VoiceGateDecision(decision="auto", reason="默认交由主模型自主权衡", source="fallback")
+
+        if turn_fp:
+            self._gate_decisions[cache_key] = (decision, time.monotonic() + _VOICE_GATE_CACHE_TTL_SECONDS)
+        return decision
+
     @HookHandler(
         "maisaka.planner.before_request",
         name="fish_planner_voice_policy",
-        description="按当前语音触发模式与 Planner 温度滑块动态调整语音扩展可见性与倾向指引",
+        description="按前置 Prompt 裁决与 Planner 温度滑块动态调整语音扩展可见性与倾向指引",
         mode=HookMode.BLOCKING,
         order=HookOrder.NORMAL,
-        timeout_ms=2500,
+        timeout_ms=10000,
         error_policy=ErrorPolicy.SKIP,
     )
     async def planner_before_request_hook(self, **kwargs: Any) -> Optional[dict[str, Any]]:
-        """在 Planner 请求前注入语音决策策略，或在非 planner 模式下隐藏语音扩展。"""
+        """在 Planner 请求前注入语音决策策略或执行三态硬干涉，并在非 planner 模式下隐藏语音扩展。"""
         items = kwargs.get("items")
         tool_definitions = kwargs.get("tool_definitions")
         if not isinstance(items, list):
@@ -2720,7 +3482,68 @@ class FishAudioVoicePlugin(MaiBotPlugin):
 
         session_id = str(kwargs.get("session_id") or "").strip()
         av = self.config.auto_voice
+        vg = getattr(self.config, "voice_gate", None)
         ext_full_name = _find_voice_extension_key(tool_definitions)
+
+        if vg is not None and vg.enabled:
+            vg_mode = str(getattr(vg, "mode", "llm_gate") or "llm_gate").strip().lower()
+            if vg_mode == "prompt_only":
+                instruction = _build_planner_voice_instruction(
+                    float(av.planner_temperature),
+                    ext_full_name,
+                    custom_prompt=str(vg.decision_prompt or ""),
+                )
+                updated_items, items_changed = _upsert_planner_instruction_item(items, session_id, instruction)
+                if items_changed:
+                    updated_kwargs["items"] = updated_items
+                    mutated = True
+                return {"action": "continue", "modified_kwargs": updated_kwargs} if mutated else None
+
+            if _has_voice_capable_tools(tool_definitions):
+                decision = await self._evaluate_voice_gate(session_id=session_id, items=items)
+                if decision.decision == "forbid":
+                    self._clear_forced_voice_token(session_id)
+                    cleaned_items, items_changed = _strip_planner_instruction_items(items)
+                    if items_changed:
+                        updated_kwargs["items"] = cleaned_items
+                        mutated = True
+                    filtered_tools, tools_changed = _filter_voice_tools_for_non_planner(tool_definitions)
+                    if tools_changed:
+                        updated_kwargs["tool_definitions"] = filtered_tools
+                        mutated = True
+                    self._log.info(
+                        "前置语音裁决=forbid (session=%s, source=%s, reason=%s)，已在本轮隐藏语音工具",
+                        session_id or "default",
+                        decision.source,
+                        decision.reason or "无",
+                    )
+                    return {"action": "continue", "modified_kwargs": updated_kwargs} if mutated else None
+
+                if decision.decision == "force":
+                    if session_id:
+                        self._register_forced_voice_token(session_id, decision.style)
+                    instruction = _build_planner_voice_instruction(
+                        float(av.planner_temperature),
+                        ext_full_name,
+                        force_voice=True,
+                        style_hint=decision.style,
+                    )
+                    updated_items, items_changed = _upsert_planner_instruction_item(items, session_id, instruction)
+                    if items_changed:
+                        updated_kwargs["items"] = updated_items
+                        mutated = True
+                    self._log.info(
+                        "前置语音裁决=force (session=%s, source=%s, style=%s, reason=%s)，已注入强制语音指令",
+                        session_id or "default",
+                        decision.source,
+                        decision.style or "无",
+                        decision.reason or "无",
+                    )
+                    return {"action": "continue", "modified_kwargs": updated_kwargs} if mutated else None
+
+                # decision == "auto"
+                self._clear_forced_voice_token(session_id)
+
         instruction = _build_planner_voice_instruction(float(av.planner_temperature), ext_full_name)
         updated_items, items_changed = _upsert_planner_instruction_item(items, session_id, instruction)
         if items_changed:
@@ -2781,7 +3604,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         **kwargs: Any,
     ) -> dict[str, Any]:
         """MaiSaka 原生回复扩展：在 Planner 选择语音时将回复文本分段合成并替换为 voice 段。"""
-        del text, kwargs
+        del text
         if phase == "prepare":
             # 保持返回空字典以同时兼容 reply 工具串行模式与 passive_replyer 并行补充模式
             return {}
@@ -2803,7 +3626,13 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             cleaned = self._strip_tags_in_reply_messages(messages)
             return {"messages": cleaned} if cleaned is not None else {}
 
-        explicit_request = bool(params.get("explicit_request", False))
+        session_id = str(kwargs.get("session_id") or "").strip()
+        if not session_id and isinstance(kwargs.get("chat"), dict):
+            chat_ctx = kwargs["chat"]
+            session_id = str(chat_ctx.get("session_id") or chat_ctx.get("stream_id") or "").strip()
+        forced_style = self._consume_forced_voice_token(session_id) if session_id else None
+
+        explicit_request = bool(params.get("explicit_request", False)) or (forced_style is not None)
         try:
             suitability = float(params.get("suitability", 0.7))
         except (TypeError, ValueError):
@@ -2857,7 +3686,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         if not flat_segments:
             return {}
 
-        style_arg = str(params.get("style") or "").strip()
+        style_arg = str(params.get("style") or "").strip() or str(forced_style or "").strip()
         voice_arg = str(params.get("voice") or "").strip()
         synthesized: list[dict[str, Any]] = []
         try:
@@ -2932,6 +3761,8 @@ class FishAudioVoicePlugin(MaiBotPlugin):
                 suitability,
                 explicit_request,
             )
+            if session_id:
+                self._record_voice_sent(session_id)
             return {"messages": out_messages}
         finally:
             await self._cleanup_deferred_files(synthesized)
@@ -2963,7 +3794,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             return None
 
         mode = self._auto_voice_mode()
-        if mode not in {"always", "probability"}:
+        if mode not in {"always", "probability", "planner"}:
             return None
 
         av = getattr(self.config, "auto_voice", None)
@@ -2984,7 +3815,17 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         if not self._is_eligible_auto_voice_text(spoken_text):
             return None
 
-        if mode == "probability":
+        forced_style = ""
+        if mode == "planner":
+            vg = getattr(self.config, "voice_gate", None)
+            if vg is None or not vg.enabled or not bool(getattr(vg, "force_fallback_on_text", True)):
+                return None
+            token_style = self._consume_forced_voice_token(stream_id)
+            if token_style is None:
+                return None
+            forced_style = token_style
+            self._log.info("VoiceGate 强制兜底生效：将 Planner 纯文本回复转为语音 (stream=%s)", stream_id)
+        elif mode == "probability":
             should_convert, from_cache = self._should_convert_by_probability(
                 stream_id,
                 float(av.random_probability),
@@ -3013,6 +3854,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
         try:
             synthesized, failed_from, synth_err = await self._synthesize_segments(
                 segments,
+                style=forced_style,
                 total_budget_sec=75.0,
             )
             if failed_from is not None:
@@ -3025,6 +3867,8 @@ class FishAudioVoicePlugin(MaiBotPlugin):
                     delay_ms=delay_ms,
                 )
                 sent_head = sent_count
+                if sent_count > 0:
+                    self._record_voice_sent(stream_id)
                 remaining_text = "\n".join(segments[sent_count:])
                 self._log.warning(
                     "分段语音第 %d/%d 段合成失败 (%s)，已发送前 %d/%d 段语音（发送错误=%s），剩余文字原样放行 (stream=%s)",
@@ -3045,6 +3889,8 @@ class FishAudioVoicePlugin(MaiBotPlugin):
                     delay_ms=delay_ms,
                 )
                 sent_head = sent_count
+                if sent_count > 0:
+                    self._record_voice_sent(stream_id)
                 if head_err:
                     await self._cleanup_deferred_files([synthesized[-1]])
                     remaining_text = "\n".join(segments[sent_count:])
@@ -3069,6 +3915,7 @@ class FishAudioVoicePlugin(MaiBotPlugin):
                 last_item["model"],
                 last_item["voice"],
             )
+            self._record_voice_sent(stream_id)
             await self._maybe_send_injected_preview_to_chat(synthesized, stream_id)
             return _build_voice_hook_result(
                 kwargs,
@@ -3124,6 +3971,9 @@ class FishAudioVoicePlugin(MaiBotPlugin):
                     stream_id,
                     delay_ms=delay_ms,
                 )
+            if sent_count > 0:
+                self._clear_forced_voice_token(stream_id)
+                self._record_voice_sent(stream_id)
             remaining = "\n".join(segments[sent_count:])
             fb_res = await self._fallback_to_text(remaining, stream_id, reason=synth_err)
             return {
@@ -3140,6 +3990,9 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             delay_ms=delay_ms,
         )
         if send_err:
+            if sent_count > 0:
+                self._clear_forced_voice_token(stream_id)
+                self._record_voice_sent(stream_id)
             remaining = "\n".join(segments[sent_count:])
             fb_res = await self._fallback_to_text(remaining, stream_id, reason=f"发送语音失败: {send_err}")
             return {
@@ -3152,6 +4005,8 @@ class FishAudioVoicePlugin(MaiBotPlugin):
 
         total_bytes = sum(int(item["audio_bytes_len"]) for item in synthesized)
         last_item = synthesized[-1]
+        self._clear_forced_voice_token(stream_id)
+        self._record_voice_sent(stream_id)
         await self._maybe_send_injected_preview_to_chat(
             synthesized,
             stream_id,
@@ -3328,6 +4183,19 @@ class FishAudioVoicePlugin(MaiBotPlugin):
             speed=speed,
             wrap_pcm=wrap_pcm,
         )
+
+    @API("fish_models", description="获取或刷新 Fish Audio 可用 TTS 模型列表", version="1", public=True)
+    async def api_list_models(self, refresh: bool = False) -> dict[str, Any]:
+        if refresh:
+            await self.refresh_available_models(force=True, timeout_seconds=5.0)
+        try:
+            current_model = self.config.voice.model
+        except (RuntimeError, AttributeError):
+            current_model = FishAudioTTSService.DEFAULT_MODEL
+        return {"success": True, "default_model": FishAudioTTSService.DEFAULT_MODEL,
+                "current_model": current_model, "models": self._get_effective_model_choices(),
+                "source": self._models_source, "updated_at": self._models_updated_at,
+                "error": self._models_last_error}
 
 
 def create_plugin() -> FishAudioVoicePlugin:

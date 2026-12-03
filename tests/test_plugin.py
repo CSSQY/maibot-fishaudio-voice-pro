@@ -9,6 +9,7 @@ import io
 import logging
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -61,15 +62,25 @@ FishAudioTTSService = tts_service_mod.FishAudioTTSService
 FishSynthesisOptions = tts_service_mod.FishSynthesisOptions
 ReferenceSample = tts_service_mod.ReferenceSample
 resolve_tts_endpoint = tts_service_mod.resolve_tts_endpoint
+parse_tts_models_from_capabilities_md = tts_service_mod.parse_tts_models_from_capabilities_md
+parse_tts_models_from_capabilities_html = tts_service_mod.parse_tts_models_from_capabilities_html
+parse_tts_models_from_openapi = tts_service_mod.parse_tts_models_from_openapi
+fetch_fish_tts_models = tts_service_mod.fetch_fish_tts_models
 
 FishAudioPluginConfig = plugin_mod.FishAudioPluginConfig
 FishAudioVoicePlugin = plugin_mod.FishAudioVoicePlugin
+DEFAULT_VOICE_GATE_PROMPT = plugin_mod.DEFAULT_VOICE_GATE_PROMPT
+VoiceGateDecision = plugin_mod.VoiceGateDecision
 apply_style_instruction = plugin_mod.apply_style_instruction
+build_voice_gate_prompt = plugin_mod.build_voice_gate_prompt
 create_plugin = plugin_mod.create_plugin
+evaluate_voice_gate_fast_rules = plugin_mod.evaluate_voice_gate_fast_rules
+extract_planner_context_summary = plugin_mod.extract_planner_context_summary
 format_emotion_tag = plugin_mod.format_emotion_tag
 has_inline_emotion_tags = plugin_mod.has_inline_emotion_tags
 inject_emotion_tags_by_rules = plugin_mod.inject_emotion_tags_by_rules
 map_annotated_to_segments = plugin_mod.map_annotated_to_segments
+parse_voice_gate_response = plugin_mod.parse_voice_gate_response
 reconcile_injected_text = plugin_mod.reconcile_injected_text
 split_tts_segments = plugin_mod.split_tts_segments
 strip_audio_tags = plugin_mod.strip_audio_tags
@@ -117,8 +128,8 @@ class ConfigAndEndpointTests(unittest.TestCase):
     def test_default_config_matches_spec(self) -> None:
         cfg = FishAudioPluginConfig()
         self.assertTrue(cfg.plugin.enabled)
-        self.assertEqual(cfg.plugin.config_version, "1.2.0")
-        self.assertEqual(cfg.voice.model, "s2.1-pro-free")
+        self.assertEqual(cfg.plugin.config_version, "1.3.0")
+        self.assertEqual(cfg.voice.model, "s3-pro-free")
         self.assertEqual(cfg.voice.api_base_url, "https://api.fish.audio/v1/tts")
         self.assertEqual(cfg.voice.voice_mode, "auto")
         self.assertEqual(cfg.voice.reference_id, "")
@@ -127,6 +138,15 @@ class ConfigAndEndpointTests(unittest.TestCase):
         self.assertAlmostEqual(cfg.auto_voice.planner_temperature, 0.5)
         self.assertAlmostEqual(cfg.auto_voice.random_probability, 0.5)
         self.assertAlmostEqual(cfg.auto_voice.decision_ttl_seconds, 8.0)
+        self.assertTrue(cfg.voice_gate.enabled)
+        self.assertEqual(cfg.voice_gate.mode, "llm_gate")
+        self.assertAlmostEqual(cfg.voice_gate.temperature, 0.1)
+        self.assertAlmostEqual(cfg.voice_gate.timeout_seconds, 3.5)
+        self.assertEqual(cfg.voice_gate.context_messages, 6)
+        self.assertAlmostEqual(cfg.voice_gate.cooldown_seconds, 0.0)
+        self.assertTrue(cfg.voice_gate.fast_rules_enabled)
+        self.assertTrue(cfg.voice_gate.force_fallback_on_text)
+        self.assertAlmostEqual(cfg.voice_gate.force_token_ttl_seconds, 30.0)
         self.assertTrue(cfg.emotion.enabled)
         self.assertEqual(cfg.emotion.mode, "hybrid")
         self.assertTrue(cfg.emotion.skip_if_already_tagged)
@@ -140,7 +160,7 @@ class ConfigAndEndpointTests(unittest.TestCase):
         data = tomllib.loads((PLUGIN_DIR / "config.example.toml").read_text(encoding="utf-8"))
         cfg = FishAudioPluginConfig.model_validate(data)
         self.assertEqual(cfg.voice.fish_api_key, "")
-        self.assertEqual(cfg.voice.model, "s2.1-pro-free")
+        self.assertEqual(cfg.voice.model, "s3-pro-free")
         self.assertEqual(cfg.auto_voice.mode, "planner")
         self.assertAlmostEqual(cfg.auto_voice.planner_temperature, 0.5)
         self.assertAlmostEqual(cfg.auto_voice.random_probability, 0.5)
@@ -171,6 +191,12 @@ class ConfigAndEndpointTests(unittest.TestCase):
         self.assertTrue(emo_fields["enabled"]["default"])
         self.assertEqual(emo_fields["mode"]["choices"], ["hybrid", "llm", "rule"])
         self.assertEqual(emo_fields["temperature"]["ui_type"], "slider")
+
+        vg_fields = schema["sections"]["voice_gate"]["fields"]
+        self.assertTrue(vg_fields["enabled"]["default"])
+        self.assertEqual(vg_fields["mode"]["choices"], ["llm_gate", "prompt_only"])
+        self.assertEqual(vg_fields["decision_prompt"]["ui_type"], "textarea")
+        self.assertEqual(vg_fields["decision_prompt"]["default"], DEFAULT_VOICE_GATE_PROMPT)
 
         # 旧版 1.0.0 enabled=true/false 迁移
         migrated_on, changed_on = plugin.normalize_plugin_config(
@@ -1703,6 +1729,536 @@ class EmotionInjectionTests(unittest.IsolatedAsyncioTestCase):
         text_only, force_flag = plugin._parse_fishaudio_command_args({"text": "/fishaudio emotion测试"})  # noqa: SLF001
         self.assertEqual(text_only, "emotion测试")
         self.assertFalse(force_flag)
+
+
+class VoiceGateTests(unittest.IsolatedAsyncioTestCase):
+    """前置 Prompt 语音裁决（llm_gate / prompt_only）、快速短路与强制兜底测试。"""
+
+    @staticmethod
+    def _sample_tools() -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "reply",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "chat_anlyze": {"type": "string"},
+                            "plugin_options": {
+                                "type": "object",
+                                "properties": {
+                                    "custom.maibot-fishaudio-voice-pro.voice_reply": {"type": "object"},
+                                    "other.plugin.extra": {"type": "object"},
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {"name": "send_voice_reply", "parameters": {"type": "object", "properties": {}}},
+            },
+        ]
+
+    @staticmethod
+    def _make_items(user_text: str, user_id: str = "u1") -> list[dict[str, Any]]:
+        return [
+            {
+                "item_type": "SystemMessageItem",
+                "meta": {"item_id": "fishaudio-voice-planner-old"},
+                "parts": [{"type": "text", "text": "旧语音策略"}],
+            },
+            {
+                "item_type": "AssistantMessageItem",
+                "meta": {"item_id": "a0"},
+                "parts": [{"type": "text", "text": "刚才聊到一半呢"}],
+            },
+            {
+                "item_type": "UserMessageItem",
+                "meta": {"item_id": user_id},
+                "parts": [{"type": "text", "text": user_text}],
+            },
+        ]
+
+    def test_context_summary_prompt_builder_and_parser(self) -> None:
+        items = self._make_items("晚安，今天好累呀", user_id="msg_u1")
+        latest_user, summary, fp1 = extract_planner_context_summary(items, max_messages=6)
+        self.assertEqual(latest_user, "晚安，今天好累呀")
+        self.assertNotIn("旧语音策略", summary)
+        self.assertIn("刚才聊到一半呢", summary)
+        self.assertIn("晚安，今天好累呀", summary)
+
+        # Tool Loop 追加无正文的工具调用记录或策略项时，当轮去重指纹应保持稳定
+        items_loop2 = list(items) + [
+            {
+                "item_type": "AssistantMessageItem",
+                "meta": {"item_id": "a_tool"},
+                "parts": [{"type": "tool_call", "name": "search"}],
+            }
+        ]
+        _, _, fp2 = extract_planner_context_summary(items_loop2, max_messages=6)
+        self.assertEqual(fp1, fp2)
+
+        # 自由模板无占位符且包含字面量 JSON 花括号时不得报错
+        free_template = '请严格输出 {"ok": 1} 格式说明：晚安场景尽量用语音。'
+        rendered_free = build_voice_gate_prompt(
+            free_template,
+            latest_user_message="晚安",
+            recent_messages="[用户] 晚安",
+            planner_temperature=0.5,
+            seconds_since_last_voice="12.0s",
+        )
+        self.assertIn('{"ok": 1}', rendered_free)
+        self.assertIn("晚安", rendered_free)
+        self.assertIn('"decision"', rendered_free)
+
+        # 显式占位符模板渲染
+        templated = "用户说：{latest_user_message} | 上下文：{recent_messages} | 温度：{planner_temperature} | 距上次：{seconds_since_last_voice}"
+        rendered_tpl = build_voice_gate_prompt(
+            templated,
+            latest_user_message="早安",
+            recent_messages="[用户] 早安",
+            planner_temperature=0.6,
+            seconds_since_last_voice="未发送",
+        )
+        self.assertIn("早安", rendered_tpl)
+        self.assertIn("0.60", rendered_tpl)
+
+        # 解析 JSON、代码块、别名、关键词与无效输出
+        parsed_json = parse_voice_gate_response('{"decision": "force", "style": "温柔", "reason": "goodnight"}')
+        self.assertEqual(parsed_json, VoiceGateDecision("force", "goodnight", "温柔", "llm"))
+
+        parsed_fenced = parse_voice_gate_response('```json\n{"decision": "text_only", "reason": "code"}\n```')
+        assert parsed_fenced is not None
+        self.assertEqual(parsed_fenced.decision, "forbid")
+        self.assertEqual(parsed_fenced.reason, "code")
+
+        self.assertEqual(parse_voice_gate_response("voice").decision, "force")  # type: ignore[union-attr]
+        self.assertEqual(parse_voice_gate_response("neutral").decision, "auto")  # type: ignore[union-attr]
+        self.assertIsNone(parse_voice_gate_response("我不太确定应该怎么选择呢"))
+
+    def test_fast_rules_explicit_cooldown_code_and_urls(self) -> None:
+        d_forbid = evaluate_voice_gate_fast_rules("我现在上课呢，别发语音，发文字就好")
+        assert d_forbid is not None
+        self.assertEqual(d_forbid.decision, "forbid")
+
+        # 用户明确求语音，即使仍在冷却期内也要强转 force
+        d_force = evaluate_voice_gate_fast_rules("发条语音给我听听吧", cooldown_remaining_sec=25.0)
+        assert d_force is not None
+        self.assertEqual(d_force.decision, "force")
+
+        d_cool = evaluate_voice_gate_fast_rules("今天天气真不错", cooldown_remaining_sec=10.0)
+        assert d_cool is not None
+        self.assertEqual(d_cool.decision, "forbid")
+
+        d_code = evaluate_voice_gate_fast_rules("帮我看这段代码 ```python\nprint(1)\n```")
+        assert d_code is not None
+        self.assertEqual(d_code.decision, "forbid")
+
+        d_url = evaluate_voice_gate_fast_rules(
+            "参考这个长链接 https://example.com/docs/" + "reference-section/" * 6
+        )
+        assert d_url is not None
+        self.assertEqual(d_url.decision, "forbid")
+
+        self.assertIsNone(evaluate_voice_gate_fast_rules("今天开心吗", cooldown_remaining_sec=0.0))
+
+    async def test_planner_before_request_three_state_hard_intervention(self) -> None:
+        llm_mock = SimpleNamespace(
+            generate=AsyncMock(
+                return_value={
+                    "success": True,
+                    "response": '{"decision": "forbid", "reason": "technical tutorial"}',
+                }
+            )
+        )
+        plugin = create_plugin()
+        plugin._ctx = _make_dummy_ctx(llm=llm_mock)  # noqa: SLF001
+        plugin.set_plugin_config(FishAudioPluginConfig().model_dump())
+        plugin.config.voice.fish_api_key = "sk-test"
+        plugin.config.auto_voice.mode = "planner"
+        plugin.config.auto_voice.planner_temperature = 0.05
+        plugin.config.emotion.enabled = False
+        plugin.config.voice_gate.enabled = True
+        plugin.config.voice_gate.mode = "llm_gate"
+        plugin.config.voice_gate.fast_rules_enabled = False
+        plugin._rebuild_runtime()  # noqa: SLF001
+
+        # 1. forbid：隐藏语音工具和 reply voice_reply 扩展，清理语音策略项
+        res_forbid = await plugin.planner_before_request_hook(
+            session_id="vg_s1",
+            items=self._make_items("给我讲讲二叉树怎么平衡", user_id="u_forbid"),
+            tool_definitions=self._sample_tools(),
+        )
+        assert res_forbid is not None
+        self.assertEqual(res_forbid["action"], "continue")
+        mk_forbid = res_forbid["modified_kwargs"]
+        out_tools = mk_forbid["tool_definitions"]
+        self.assertEqual([t["function"]["name"] for t in out_tools], ["reply"])
+        reply_opts = out_tools[0]["function"]["parameters"]["properties"]["plugin_options"]["properties"]
+        self.assertNotIn("custom.maibot-fishaudio-voice-pro.voice_reply", reply_opts)
+        self.assertIn("other.plugin.extra", reply_opts)
+        self.assertFalse(
+            any(
+                isinstance(it, dict)
+                and str((it.get("meta") or {}).get("item_id", "")).startswith("fishaudio-voice-planner-")
+                for it in mk_forbid["items"]
+            )
+        )
+
+        # 2. force + 主模型忽略指令仅发纯文字：出站 auto_voice_hook 强转兜底并带入风格建议
+        llm_mock.generate = AsyncMock(
+            return_value={
+                "success": True,
+                "response": '{"decision": "force", "style": "俏皮", "reason": "playful"}',
+            }
+        )
+        res_force_text = await plugin.planner_before_request_hook(
+            session_id="vg_s1",
+            items=self._make_items("哄哄我嘛", user_id="u_force_1"),
+            tool_definitions=self._sample_tools(),
+        )
+        assert res_force_text is not None
+        self.assertEqual(res_force_text["action"], "continue")
+        mk_force = res_force_text["modified_kwargs"]
+        self.assertEqual([t["function"]["name"] for t in mk_force["tool_definitions"]], ["reply", "send_voice_reply"])
+        injected_texts = [
+            it["parts"][0]["text"]
+            for it in mk_force["items"]
+            if isinstance(it, dict)
+            and str((it.get("meta") or {}).get("item_id", "")).startswith("fishaudio-voice-planner-")
+        ]
+        self.assertEqual(len(injected_texts), 1)
+        self.assertIn("俏皮", injected_texts[0])
+
+        synth_calls: list[dict[str, Any]] = []
+
+        async def _fake_synth(text: str, **kwargs: Any) -> dict[str, Any]:
+            synth_calls.append({"text": text, "kwargs": kwargs})
+            raw = f"AUDIO:{text}".encode("utf-8")
+            return {
+                "success": True,
+                "audio_base64": base64.b64encode(raw).decode("ascii"),
+                "audio_bytes_len": len(raw),
+                "text": text,
+                "model": "s2.1-pro-free",
+                "voice": "default",
+                "format": "mp3",
+            }
+
+        plugin._tts_service.synthesize = AsyncMock(side_effect=_fake_synth)  # noqa: SLF001
+        hook_msg = {
+            "session_id": "vg_s1",
+            "raw_message": [{"type": "text", "data": "好啦好啦，不气不气"}],
+        }
+        hook_out = await plugin.auto_voice_hook(stream_id="vg_s1", message=hook_msg)
+        self.assertIsNotNone(hook_out)
+        assert hook_out is not None
+        self.assertEqual(hook_out["modified_kwargs"]["message"]["raw_message"][0]["type"], "voice")
+        self.assertEqual(synth_calls[-1]["text"], "[俏皮] 好啦好啦，不气不气")
+        self.assertIn("vg_s1", plugin._last_voice_sent_at)  # noqa: SLF001
+
+        # 令牌消费一次后不应重复触发二次强转
+        second_hook_out = await plugin.auto_voice_hook(stream_id="vg_s1", message=hook_msg)
+        self.assertIsNone(second_hook_out)
+
+        # 3. 关闭 force_fallback_on_text 时：plain text 不走 auto_voice_hook 强转，但 force 令牌仍赋能 voice_reply_extension
+        plugin.config.voice_gate.force_fallback_on_text = False
+        llm_mock.generate = AsyncMock(
+            return_value={
+                "success": True,
+                "response": '{"decision": "force", "style": "神秘", "reason": "no_hook_fallback"}',
+            }
+        )
+        await plugin.planner_before_request_hook(
+            session_id="vg_s1b",
+            items=self._make_items("讲个睡前小故事", user_id="u_force_1b"),
+            tool_definitions=self._sample_tools(),
+        )
+        self.assertIsNone(
+            await plugin.auto_voice_hook(
+                stream_id="vg_s1b",
+                message={"session_id": "vg_s1b", "raw_message": [{"type": "text", "data": "纯文字测试"}]},
+            )
+        )
+        ext_res_nofb = await plugin.voice_reply_extension(
+            phase="before_send",
+            session_id="vg_s1b",
+            parameters={"use_voice": True, "suitability": 0.4, "explicit_request": False},
+            messages=[{"segments": [{"type": "text", "data": "从前有座山"}], "quote_previous": False}],
+        )
+        self.assertEqual(ext_res_nofb["messages"][0]["segments"][0]["type"], "voice")
+        self.assertEqual(synth_calls[-1]["text"], "[神秘] 从前有座山")
+
+        # 4. 开启 force_fallback_on_text 时 force + voice_reply_extension 正常配合并防双发
+        plugin.config.voice_gate.force_fallback_on_text = True
+        llm_mock.generate = AsyncMock(
+            return_value={
+                "success": True,
+                "response": '{"decision": "force", "style": "温柔", "reason": "comfort"}',
+            }
+        )
+        await plugin.planner_before_request_hook(
+            session_id="vg_s2",
+            items=self._make_items("有点难过", user_id="u_force_2"),
+            tool_definitions=self._sample_tools(),
+        )
+        ext_res = await plugin.voice_reply_extension(
+            phase="before_send",
+            session_id="vg_s2",
+            parameters={"use_voice": True, "suitability": 0.4, "explicit_request": False},
+            messages=[{"segments": [{"type": "text", "data": "抱抱你，没关系的"}], "quote_previous": False}],
+        )
+        self.assertEqual(ext_res["messages"][0]["segments"][0]["type"], "voice")
+        self.assertEqual(synth_calls[-1]["text"], "[温柔] 抱抱你，没关系的")
+        # voice_reply_extension 消费后，后续出站 Hook 不应二次强转
+        self.assertIsNone(
+            await plugin.auto_voice_hook(
+                stream_id="vg_s2",
+                message={"session_id": "vg_s2", "raw_message": [{"type": "text", "data": "纯文字补充"}]},
+            )
+        )
+
+        # 5. auto 与超时降级：均保持普通模式、工具可见且不发放强制令牌
+        llm_mock.generate = AsyncMock(side_effect=asyncio.TimeoutError())
+        plugin.config.voice_gate.timeout_seconds = 0.5
+        res_timeout = await plugin.planner_before_request_hook(
+            session_id="vg_s3",
+            items=self._make_items("顺便问个事", user_id="u_timeout"),
+            tool_definitions=self._sample_tools(),
+        )
+        assert res_timeout is not None
+        self.assertEqual(res_timeout["action"], "continue")
+        self.assertEqual(
+            [t["function"]["name"] for t in res_timeout["modified_kwargs"]["tool_definitions"]],
+            ["reply", "send_voice_reply"],
+        )
+        self.assertIsNone(plugin._consume_forced_voice_token("vg_s3"))  # noqa: SLF001
+
+    async def test_subagent_skip_tool_loop_cache_and_prompt_only(self) -> None:
+        llm_mock = SimpleNamespace(
+            generate=AsyncMock(
+                return_value={
+                    "success": True,
+                    "response": '{"decision": "forbid", "reason": "no voice"}',
+                }
+            )
+        )
+        plugin = create_plugin()
+        plugin._ctx = _make_dummy_ctx(llm=llm_mock)  # noqa: SLF001
+        plugin.set_plugin_config(FishAudioPluginConfig().model_dump())
+        plugin.config.auto_voice.mode = "planner"
+        plugin.config.voice_gate.enabled = True
+        plugin.config.voice_gate.mode = "llm_gate"
+        plugin.config.voice_gate.fast_rules_enabled = True
+        plugin._rebuild_runtime()  # noqa: SLF001
+
+        # 1. 子代理空工具列表跳过前置 LLM 裁决
+        await plugin.planner_before_request_hook(
+            session_id="vg_cache_s",
+            items=self._make_items("普通问答", user_id="u_sub"),
+            tool_definitions=[],
+        )
+        self.assertEqual(llm_mock.generate.await_count, 0)
+
+        # 2. 同轮 Tool Loop 多步请求复用缓存（只调 1 次 LLM）
+        step1_items = self._make_items("帮我查一下日程", user_id="u_turn1")
+        r1 = await plugin.planner_before_request_hook(
+            session_id="vg_cache_s",
+            items=step1_items,
+            tool_definitions=self._sample_tools(),
+        )
+        step2_items = list(step1_items) + [
+            {
+                "item_type": "AssistantMessageItem",
+                "meta": {"item_id": "a_tool_step"},
+                "parts": [{"type": "tool_call", "name": "calendar"}],
+            }
+        ]
+        r2 = await plugin.planner_before_request_hook(
+            session_id="vg_cache_s",
+            items=step2_items,
+            tool_definitions=self._sample_tools(),
+        )
+        self.assertEqual(llm_mock.generate.await_count, 1)
+        assert r1 is not None and r2 is not None
+        self.assertEqual([t["function"]["name"] for t in r1["modified_kwargs"]["tool_definitions"]], ["reply"])
+        self.assertEqual([t["function"]["name"] for t in r2["modified_kwargs"]["tool_definitions"]], ["reply"])
+
+        # 3. prompt_only 模式不调用裁判 LLM，仅将 decision_prompt 软注入主提示词
+        llm_mock.generate.reset_mock()
+        plugin.config.voice_gate.mode = "prompt_only"
+        plugin.config.voice_gate.decision_prompt = "深夜道晚安场景请尽量用语音。"
+        r_prompt_only = await plugin.planner_before_request_hook(
+            session_id="vg_po_s",
+            items=self._make_items("睡了，晚安", user_id="u_po"),
+            tool_definitions=self._sample_tools(),
+        )
+        self.assertEqual(llm_mock.generate.await_count, 0)
+        assert r_prompt_only is not None
+        po_texts = [
+            it["parts"][0]["text"]
+            for it in r_prompt_only["modified_kwargs"]["items"]
+            if isinstance(it, dict)
+            and str((it.get("meta") or {}).get("item_id", "")).startswith("fishaudio-voice-planner-")
+        ]
+        self.assertEqual(len(po_texts), 1)
+        self.assertIn("深夜道晚安场景请尽量用语音。", po_texts[0])
+
+
+class ModelDiscoveryAndDynamicSchemaTests(unittest.IsolatedAsyncioTestCase):
+    def test_document_parsers_and_model_migration(self) -> None:
+        markdown = """# Overview
+## Models
+* **`s2.1-pro-free`**: old free model
+* **`s3-pro`**: current model
+- **`s4-pro-free`**: future model
+* **Live 3**: realtime
+* **`live3`**: realtime
+For speech to text, use POST /v1/asr:
+* **`transcribe-1-pro`**: transcription
+* **`voice-design-1`**: design
+## Next
+* **`not-a-model`**
+"""
+        self.assertEqual(parse_tts_models_from_capabilities_md(markdown), ["s3-pro", "s4-pro-free"])
+        openapi = {"paths": {"/v1/tts": {"post": {"parameters": [
+            {"in": "header", "name": "model", "schema": {"enum": [
+                "s1", "s2.1-pro-free", "s3-pro", "s4-pro", "transcribe-1-pro"
+            ]}}
+        ]}}}}
+        self.assertEqual(parse_tts_models_from_openapi(openapi),
+                         ["s3-pro-free", "s1", "s3-pro", "s4-pro"])
+        html = '<h2 id="models">Models</h2><code>s2.1-pro-free</code><code>s4-pro</code><p>For speech to text</p><code>transcribe-1</code>'
+        self.assertEqual(parse_tts_models_from_capabilities_html(html), ["s4-pro"])
+
+        self.assertEqual(plugin_mod.VoiceSectionConfig.model_validate({"model": " s2.1-pro-free "}).model,
+                         "s3-pro-free")
+        self.assertEqual(plugin_mod.VoiceSectionConfig.model_validate({"model": "s4-pro-free"}).model,
+                         "s4-pro-free")
+        self.assertEqual(plugin_mod.VoiceSectionConfig.model_validate({"model": " "}).model,
+                         "s3-pro-free")
+        normalized, migrated = create_plugin().normalize_plugin_config({
+            "plugin": {"config_version": "1.2.0"}, "voice": {"model": "s2.1-pro-free"}
+        })
+        self.assertTrue(migrated)
+        self.assertEqual(normalized["voice"]["model"], "s3-pro-free")
+
+    async def test_fetch_sources_and_builtin_fallback(self) -> None:
+        class Response:
+            def __init__(self, status: int, body: str) -> None:
+                self.status = status
+                self.body = body
+
+            async def __aenter__(self) -> "Response":
+                return self
+
+            async def __aexit__(self, *_args: Any) -> None:
+                pass
+
+            async def text(self) -> str:
+                return self.body
+
+        class Session:
+            def __init__(self, responses: list[Response]) -> None:
+                self.responses = responses
+                self.requests: list[str] = []
+
+            def get(self, url: str, **kwargs: Any) -> Response:
+                self.requests.append(url)
+                self.assert_headers = kwargs["headers"]
+                return self.responses.pop(0)
+
+        markdown = "## Models\n* **`s3-pro-free`**\n* **`s4-pro`**\n"
+        primary = Session([Response(200, markdown)])
+        result = await fetch_fish_tts_models(session=primary)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["source"], "capabilities_md")
+        self.assertEqual(result["models"], ["s3-pro-free", "s4-pro"])
+        self.assertIn("User-Agent", primary.assert_headers)
+
+        import json
+        spec = {"paths": {"/v1/tts": {"post": {"parameters": [
+            {"in": "header", "name": "model", "schema": {"enum": ["s3-pro"]}}
+        ]}}}}
+        secondary = Session([Response(503, ""), Response(200, json.dumps(spec))])
+        result = await fetch_fish_tts_models(session=secondary)
+        self.assertEqual(result["source"], "openapi_json")
+        self.assertEqual(result["models"], ["s3-pro-free", "s3-pro"])
+        failed = Session([Response(503, ""), Response(503, ""), Response(503, "")])
+        result = await fetch_fish_tts_models(session=failed)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["source"], "fallback")
+        self.assertEqual(result["models"], list(FishAudioTTSService.DEFAULT_SUPPORTED_MODELS))
+
+    def test_s3_free_low_latency_fallback(self) -> None:
+        service = FishAudioTTSService("sk-test")
+        with self.assertLogs(service.logger, level="WARNING"):
+            free_payload = service.build_payload("hello", FishSynthesisOptions(model="s3-pro-free", latency="low"))
+        pro_payload = service.build_payload("hello", FishSynthesisOptions(model="s3-pro", latency="low"))
+        self.assertEqual(free_payload["latency"], "balanced")
+        self.assertEqual(pro_payload["latency"], "low")
+
+    async def test_dynamic_schema_widgets_api_and_disk_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin()
+            plugin._set_context(_make_dummy_ctx())
+            plugin._ctx.paths.data_dir = Path(tmp)
+            cfg = FishAudioPluginConfig()
+            cfg.voice.model = "s4-custom"
+            plugin._plugin_config_instance = cfg
+            fetched = {"success": True, "models": ["s3-pro-free", "s4-pro"],
+                       "source": "capabilities_md", "fetched_at": time.time(), "error": ""}
+            with patch.object(plugin_mod, "fetch_fish_tts_models", new=AsyncMock(return_value=fetched)) as mock_fetch:
+                status = await plugin.refresh_available_models(force=True)
+                self.assertTrue(status["success"])
+                schema = plugin.get_webui_config_schema()
+                field = schema["sections"]["voice"]["fields"]["model"]
+                self.assertEqual(field["type"], "select")
+                self.assertEqual(field["ui_type"], "select")
+                self.assertEqual(field["choices"], ["s3-pro-free", "s4-pro", "s4-custom"])
+                self.assertEqual(field["default"], "s3-pro-free")
+                widgets = await plugin.get_config_widget_state()
+                self.assertIn("s4-pro", widgets["models_status"].text)
+                self.assertEqual(widgets["models_status"].tone, "success")
+                await plugin.on_config_widget_action("refresh_models")
+                self.assertEqual(mock_fetch.await_count, 2)
+                with self.assertRaises(ValueError):
+                    await plugin.on_config_widget_action("unknown")
+                api = await plugin.api_list_models(refresh=True)
+                self.assertEqual(api["default_model"], "s3-pro-free")
+                self.assertEqual(api["current_model"], "s4-custom")
+                self.assertEqual(mock_fetch.await_count, 3)
+
+            recovered = create_plugin()
+            recovered._set_context(_make_dummy_ctx())
+            recovered._ctx.paths.data_dir = Path(tmp)
+            recovered._plugin_config_instance = cfg
+            with patch.object(plugin_mod, "fetch_fish_tts_models", new=AsyncMock(return_value=fetched)):
+                await recovered.on_load()
+                self.assertEqual(recovered._available_models, ["s3-pro-free", "s4-pro"])
+                self.assertEqual(recovered._models_source, "cache")
+                await recovered.on_unload()
+            self.assertIsNone(recovered._models_periodic_task)
+            self.assertIsNone(recovered._models_refresh_task)
+
+    async def test_on_load_offline_refresh_and_clean_unload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = create_plugin()
+            plugin._set_context(_make_dummy_ctx())
+            plugin._ctx.paths.data_dir = Path(tmp)
+            plugin._plugin_config_instance = FishAudioPluginConfig()
+            result = {"success": True, "models": ["s3-pro-free", "s4-pro"],
+                      "source": "capabilities_md", "fetched_at": time.time(), "error": ""}
+            with patch.object(plugin_mod, "fetch_fish_tts_models", new=AsyncMock(return_value=result)) as mock_fetch:
+                await plugin.on_load()
+                await asyncio.sleep(0)
+                await plugin.on_unload()
+                self.assertGreaterEqual(mock_fetch.await_count, 1)
+            self.assertIsNone(plugin._models_periodic_task)
+            self.assertIsNone(plugin._models_refresh_task)
 
 
 if __name__ == "__main__":

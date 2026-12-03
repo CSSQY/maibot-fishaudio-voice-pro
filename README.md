@@ -4,8 +4,10 @@
 
 ## 核心特性
 
-1. **原生 Fish Audio OpenAPI v1 协议适配**
-   - 使用标准请求头 `Authorization: Bearer <token>` 与 `model`（默认 `s2.1-pro-free`，支持切换 `s2.1-pro`、`s2-pro`、`drama-3`、`s1`）。
+1. **原生 Fish Audio OpenAPI v1 协议适配与实时模型列表同步**
+   - 使用标准请求头 `Authorization: Bearer <token>` 与 `model`（默认 `s3-pro-free`，支持平滑迁移旧配置 `s2.1-pro-free`，并支持切换 `s3-pro`、`drama-3`、`s2.1-pro`、`s2-pro`、`s1` 及后续官方新增模型）。
+   - 自动从 Fish Audio 官方文档（`https://docs.fish.audio/overview/capabilities.md`，异常时按需降级至 `openapi.json` 与网页/内置列表）异步获取最新可用 TTS 模型列表并本地缓存，打开配置页时实时更新 WebUI「TTS 模型」下拉选项，同时提供配置页运行状态显示与「刷新模型列表」按钮。
+   - 针对 `s3-pro-free` 自动兼容处理：若配置了不支持的 `latency = "low"`，发送前自动回落至 `"balanced"` 防止接口报错。
    - 同时支持 `application/json` 与基于 `msgpack` 的 `application/msgpack` 二进制参考音频上传。
    - 自动归一化接口地址：填写 `https://api.fish.audio`、`/v1` 或完整 `/v1/tts` 均可正确路由。
 2. **多种音色获取策略（默认开箱即用）**
@@ -29,6 +31,10 @@
    - 默认开启（`enabled = true`），在发送给 Fish Audio 合成前自动按语句语义与起伏转折在句首及句中插入 `[开心的语气]`、`[平静]`、`[语气激动]`、`[哼歌]` 等行内标签（`s1` 模型自动转为圆括号格式）。
    - 支持三种模式：`hybrid`（默认：优先调用宿主大模型细腻标注，超时/失败无感回退本地规则）、`llm`（仅调用宿主大模型）与 `rule`（纯本地启发式规则零延迟注入）。
    - 内置原文防篡改校验与转换文本可视机制：控制台 `INFO` 日志及语音消息元信息/WebUI 观察面板默认展示实际带 `[情绪标签]` 的转换文本（`show_injected_text = true`），失败降级发文字时仍会自动剥离标签；如需在聊天窗口边听边看标签文本，可开启 `send_injected_text_to_chat = true`。
+8. **前置 Prompt 语音裁决（`[voice_gate]`）**
+   - 默认开启（`enabled = true`），在 `auto_voice.mode = "planner"` 下于主 Planner 模型生成回复前先行研判最近对话上下文。
+   - 支持 `llm_gate`（默认：基于用户自定义 `decision_prompt` 执行 `force` / `forbid` / `auto` 三态硬干涉——`forbid` 物理隐藏语音工具与扩展，`force` 注入强指令并配合出站兜底确保不退回纯文字，`auto` 放行给主模型自主权衡）与 `prompt_only`（零额外调用，仅注入软引导规则）两种模式。
+   - 内置零延迟本地快速规则短路（显式要求语音/文字、冷却时间、代码块与长链接检测）与多步 Tool Loop 同轮次决策缓存，避免单轮对话重复裁决。
 
 ## 目录结构
 
@@ -49,13 +55,13 @@ custom_maibot-fishaudio-voice-pro/
 
 ## 快速配置
 
-在 `config.toml` 中填写 `[voice]` 段的 `fish_api_key` 与 `model`（默认 `s2.1-pro-free`）：
+在 `config.toml` 中填写 `[voice]` 段的 `fish_api_key` 与 `model`（默认 `s3-pro-free`）：
 
 ```toml
 [voice]
 fish_api_key = "your-fish-audio-api-key"
 api_base_url = "https://api.fish.audio/v1/tts"
-model = "s2.1-pro-free"
+model = "s3-pro-free"
 voice_mode = "auto"
 reference_id = ""
 audio_format = "mp3"
@@ -96,6 +102,17 @@ send_injected_text_to_chat = false
 
 并默认在插件/TTS `INFO` 日志及 WebUI 观察面板的语音文本摘要中直接展示注入后的完整内容（语音合成失败降级为纯文本时，仍会自动剥离标签仅发干净原文）；若需要直接在 QQ/微信聊天窗口查看实际转换的带标签文本，可将 `send_injected_text_to_chat` 设为 `true`。
 
+### 前置 Prompt 语音裁决（`[voice_gate]`）
+
+仅在 `[auto_voice].mode = "planner"` 时生效，用于在主模型进入正式规划思考之前决定当次回复的语音策略：
+
+- `mode = "llm_gate"`（默认）：先结合最近 `context_messages` 条对话与你的自定义 `decision_prompt` 快速输出 `force` / `forbid` / `auto` 裁决（超时默认 `3.5s` 自动降级为 `auto`）：
+  - `forbid`：隐藏本轮 `send_voice_reply` 工具与 `reply` 的语音扩展选项，强制主模型发纯文字；
+  - `force`：向 Planner 注入强制语音指令并颁发一次性兜底令牌（有效期 `force_token_ttl_seconds`）；若开启 `force_fallback_on_text` 且主模型依然只输出了纯文本，出站 Hook 会自动兜底将其合成为语音发出；
+  - `auto`：保留正常的 `planner_temperature` 提示词策略由主模型自行决定。
+- `mode = "prompt_only"`：不额外调用裁判 LLM，直接将 `decision_prompt` 附加到 Planner 提示词中作为软约束。
+- `fast_rules_enabled = true`：先走零延迟本地规则短路（明确拒绝语音、代码块或长 URL 直接 `forbid`；明确索要语音直接 `force`；在 `cooldown_seconds` 冷却期内且未明确要求语音时 `forbid`）。
+
 ## 暴露组件
 
 - `@Command("fishaudio")`：提供聊天强制语音转换命令：
@@ -106,6 +123,8 @@ send_injected_text_to_chat = false
 - `@HookHandler("send_service.before_send")`（`fish_auto_voice`）：在 `mode = "always"` 或 `"probability"` 时按策略将出站纯文本按句/长度分段转为 `voice` 消息发送，失败自动放行纯文本；同时清理语音消息上不兼容的引用标记。
 - `@Tool("send_voice_reply")`（`visibility="visible"`）：供 MaiBot 对话决策直接显式调用的语音回复工具（参数：`text` 必填，`voice` / `style` 可选）。
 - `@API("fish_tts")`：供其他插件跨插件调用的公共合成接口，返回 `{success, audio_base64, audio_bytes_len, format, model, voice, text}`（开启 `[storage].save_output_audio` 且 `retain_minutes > 0` 时附带 `audio_path`）。
+- `@API("fish_models")`：供外部查询或强制刷新当前可用 Fish Audio TTS 模型列表（支持 `refresh=True`）。
+- 配置页运行时控件（`config_widgets`）：实时展示已同步的 TTS 模型列表与同步时间，并提供「刷新模型列表」按钮即时同步。
 
 
 ## 安装与部署

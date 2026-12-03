@@ -6,10 +6,22 @@ import asyncio
 import base64
 import json
 import logging
+import re
+import time
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
 import aiohttp
+
+DEPRECATED_MODEL_MIGRATIONS: dict[str, str] = {"s2.1-pro-free": "s3-pro-free"}
+CAPABILITIES_MD_URL = "https://docs.fish.audio/overview/capabilities.md"
+CAPABILITIES_HTML_URL = "https://docs.fish.audio/overview/capabilities"
+OPENAPI_SPEC_URL = "https://docs.fish.audio/api-reference/openapi.json"
+_MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_DOC_HEADERS = {
+    "Accept": "text/markdown, text/plain, application/json, text/html;q=0.9",
+    "User-Agent": "maibot-fishaudio-voice-pro/1.3.0",
+}
 
 try:
     import msgpack
@@ -34,7 +46,7 @@ def resolve_tts_endpoint(raw_url: str) -> str:
 class FishSynthesisOptions:
     """Fish Audio `/v1/tts` 合成参数快照。"""
 
-    model: str = "s2.1-pro-free"
+    model: str = "s3-pro-free"
     audio_format: str = "mp3"
     sample_rate: int = 0
     mp3_bitrate: int = 128
@@ -74,8 +86,9 @@ class FishAudioTTSService:
     """
 
     DEFAULT_API_URL = "https://api.fish.audio/v1/tts"
-    DEFAULT_MODEL = "s2.1-pro-free"
-    SUPPORTED_MODELS = ("s2.1-pro-free", "s2.1-pro", "s2-pro", "drama-3", "s1")
+    DEFAULT_MODEL = "s3-pro-free"
+    DEFAULT_SUPPORTED_MODELS = ("s3-pro-free", "s3-pro", "drama-3", "s2.1-pro", "s2-pro", "s1")
+    SUPPORTED_MODELS = DEFAULT_SUPPORTED_MODELS
     SUPPORTED_FORMATS = ("mp3", "wav", "pcm", "opus")
     SUPPORTED_LATENCIES = ("balanced", "normal", "low")
     SUPPORTED_MP3_BITRATES = (64, 128, 192)
@@ -179,6 +192,9 @@ class FishAudioTTSService:
         latency = (options.latency or "balanced").strip().lower()
         if latency not in self.SUPPORTED_LATENCIES:
             latency = "balanced"
+        if (options.model or "").strip().lower() == "s3-pro-free" and latency == "low":
+            latency = "balanced"
+            self.logger.warning("Fish Audio s3-pro-free 不支持 latency=low，已自动回落为 balanced")
 
         payload: dict[str, Any] = {
             "text": text,
@@ -300,6 +316,14 @@ class FishAudioTTSService:
                 ),
             )
         return self._session
+
+    async def fetch_available_models(self, *, timeout_seconds: float = 5.0) -> dict[str, Any]:
+        try:
+            session = await self._get_session()
+        except Exception as exc:
+            self.logger.warning("获取 Fish Audio 文档会话失败: %s", exc)
+            session = None
+        return await fetch_fish_tts_models(session=session, timeout_seconds=timeout_seconds, logger=self.logger)
 
     async def close(self) -> None:
         sessions: list[Any] = []
@@ -488,3 +512,118 @@ class FishAudioTTSService:
             "audio_bytes_len": len(body),
             "text": text_content,
         }
+
+
+def normalize_tts_model_list(
+    models: Sequence[str], *, preferred_first: str = FishAudioTTSService.DEFAULT_MODEL
+) -> list[str]:
+    result: list[str] = []
+    for raw in models:
+        if not isinstance(raw, str):
+            continue
+        model = raw.strip()
+        lowered = model.lower()
+        if (
+            not _MODEL_ID_RE.fullmatch(model)
+            or lowered.startswith(("transcribe", "voice-design"))
+            or lowered in {"live3", "live-3"}
+            or lowered in DEPRECATED_MODEL_MIGRATIONS
+            or model in result
+        ):
+            continue
+        result.append(model)
+    if preferred_first in result:
+        result.remove(preferred_first)
+        result.insert(0, preferred_first)
+    return result
+
+
+def parse_tts_models_from_capabilities_md(markdown_text: str) -> list[str]:
+    heading = re.search(r"(?im)^##\s+Models\s*$", markdown_text)
+    if not heading:
+        return []
+    section = re.split(r"(?im)^##\s+", markdown_text[heading.end():], maxsplit=1)[0]
+    section = re.split(
+        r"(?im)^\s*(?:For speech to text|POST\s+/v1/(?:asr|voice-design))|transcribe-",
+        section,
+        maxsplit=1,
+    )[0]
+    slugs = re.findall(r"(?m)^\s*[*-]\s+\*\*`([^`]+)`\*\*", section)
+    return normalize_tts_model_list(slugs)
+
+
+def parse_tts_models_from_openapi(openapi_data: Any) -> list[str]:
+    try:
+        parameters = openapi_data["paths"]["/v1/tts"]["post"]["parameters"]
+    except (TypeError, KeyError):
+        return []
+    for parameter in parameters:
+        if not isinstance(parameter, dict) or parameter.get("in") != "header" or parameter.get("name") != "model":
+            continue
+        models = parameter.get("schema", {}).get("enum", [])
+        if not isinstance(models, list):
+            return []
+        if ("s2.1-pro-free" in models or "s3-pro" in models) and "s3-pro-free" not in models:
+            models = [*models, "s3-pro-free"]
+        return normalize_tts_model_list(models)
+    return []
+
+
+def parse_tts_models_from_capabilities_html(html_text: str) -> list[str]:
+    marker = re.search(r'>\s*Models\s*<|id=["\']models["\']', html_text, re.IGNORECASE)
+    if not marker:
+        return []
+    section = re.split(r"For speech to text|/v1/asr", html_text[marker.end():], maxsplit=1, flags=re.IGNORECASE)[0]
+    return normalize_tts_model_list(re.findall(r"<code>\s*([a-zA-Z0-9][a-zA-Z0-9._-]*)\s*</code>", section, re.IGNORECASE))
+
+
+async def fetch_fish_tts_models(
+    *,
+    session: Optional[aiohttp.ClientSession] = None,
+    capabilities_md_url: str = CAPABILITIES_MD_URL,
+    openapi_url: str = OPENAPI_SPEC_URL,
+    capabilities_html_url: str = CAPABILITIES_HTML_URL,
+    timeout_seconds: float = 5.0,
+    logger: Optional[logging.Logger] = None,
+) -> dict[str, Any]:
+    owned_session = session is None
+    last_error = "model documents unavailable"
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    try:
+        if session is None:
+            session = aiohttp.ClientSession(trust_env=True)
+        for source, url, parser in (
+            ("capabilities_md", capabilities_md_url, parse_tts_models_from_capabilities_md),
+            ("openapi_json", openapi_url, parse_tts_models_from_openapi),
+            ("capabilities_html", capabilities_html_url, parse_tts_models_from_capabilities_html),
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                timeout = aiohttp.ClientTimeout(total=min(3.5, remaining))
+                async with asyncio.timeout(remaining):
+                    async with session.get(url, headers=_DOC_HEADERS, timeout=timeout) as response:
+                        if response.status != 200:
+                            raise ValueError(f"HTTP {response.status}")
+                        body = await response.text()
+                        models = parser(json.loads(body) if source == "openapi_json" else body)
+                if models:
+                    return {"success": True, "models": models, "source": source, "fetched_at": time.time(), "error": ""}
+                last_error = f"{source}: no TTS models found"
+            except Exception as exc:
+                last_error = f"{source}: {type(exc).__name__}: {exc}"
+                if logger is not None:
+                    logger.warning("Fish Audio 模型列表获取失败: %s", last_error)
+    except Exception as exc:
+        last_error = f"{type(exc).__name__}: {exc}"
+    finally:
+        if owned_session and session is not None:
+            await session.close()
+    return {
+        "success": False,
+        "models": list(FishAudioTTSService.DEFAULT_SUPPORTED_MODELS),
+        "source": "fallback",
+        "fetched_at": 0.0,
+        "error": last_error,
+    }
